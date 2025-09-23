@@ -173,24 +173,4 @@ list_saved_results()
 - Transformers 4.20+
 - CUDA (recomendado para GPU)
 
-## Dataset
 
-O benchmark utiliza o dataset **VerboVision/Flickr30k-PT-Framed30k** que contém:
-- Imagens do Flickr30k
-- Legendas em português
-- Múltiplas legendas por imagem (coluna 'captions')
-
-## Limitações
-
-- O benchmark usa apenas o conjunto de treino do dataset
-- Exemplos negativos são selecionados aleatoriamente
-- Não considera similaridade semântica entre exemplos negativos
-- Focado em retrieval exato (não ranking)
-
-## Contribuições
-
-Para melhorar o benchmark:
-1. Adicionar métricas de ranking (MRR, NDCG)
-2. Implementar seleção mais inteligente de exemplos negativos
-3. Adicionar suporte a outros datasets
-4. Incluir análise de casos de erro
