@@ -4,30 +4,54 @@ from datasets import load_dataset
 from transformers import AutoProcessor, AutoModel
 from PIL import Image
 import random
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 import time
 from tqdm import tqdm
+import argparse
 
 class CLIPRetrievalBenchmark:
-    def __init__(self, model_name: str = "openai/clip-vit-base-patch32"):
+    def __init__(self, model_name: str = "openai/clip-vit-base-patch32", caption_selection: str = "longest", dataset_id: str = "VerboVision/Flickr30k-PT-Framed30k", dataset_split: str = "test", caption_field: str = "captions", load_model: bool = True):
         """
         Inicializa o benchmark de retrieval para modelos CLIP-like
         
         Args:
             model_name: Nome do modelo CLIP a ser usado
+            caption_selection: Política para escolher a legenda quando houver várias por imagem
+            dataset_id: ID do dataset no HuggingFace Hub
+            dataset_split: Split do dataset a ser usado (ex.: train/validation/test)
+            caption_field: Nome do campo no dataset que contém as captions
+            load_model: Se False, não carrega o modelo/processor (útil para apenas gerar pares)
         """
         self.model_name = model_name
+        if caption_selection not in {"longest", "shortest"}:
+            raise ValueError("caption_selection deve ser 'longest' ou 'shortest'")
+        self.caption_selection = caption_selection
+        self.dataset_id = dataset_id
+        self.dataset_split = dataset_split
+        self.caption_field = caption_field
         # Carrega modelo e processor de forma genérica para suportar CLIP/SigLIP/M-CLIP/MetaCLIP
-        self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-        self.model = AutoModel.from_pretrained(model_name, trust_remote_code=True, torch_dtype=torch.bfloat16)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model.to(self.device)
+        if load_model:
+            self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+            self.model = AutoModel.from_pretrained(model_name, trust_remote_code=True, torch_dtype=torch.bfloat16)
+            self.model.to(self.device)
+        else:
+            self.processor = None
+            self.model = None
         
         # Carrega o dataset
-        print("Carregando dataset VerboVision/Flickr30k-PT-Framed30k...")
-        self.dataset = load_dataset("VerboVision/Flickr30k-PT-Framed30k")
-        self.train_data = self.dataset['test']
-        print(f"Dataset carregado com {len(self.train_data)} exemplos")
+        print(f"Carregando dataset {self.dataset_id}...")
+        self.dataset = load_dataset(self.dataset_id)
+        if self.dataset_split not in self.dataset:
+            raise ValueError(f"Split '{self.dataset_split}' não encontrado no dataset {self.dataset_id}. Splits disponíveis: {list(self.dataset.keys())}")
+        self.train_data = self.dataset[self.dataset_split]
+        # valida existência do campo de captions
+        if len(self.train_data) == 0:
+            raise ValueError("Split selecionado está vazio.")
+        sample_keys = self.train_data.column_names if hasattr(self.train_data, 'column_names') else list(self.train_data[0].keys())
+        if self.caption_field not in sample_keys:
+            raise ValueError(f"Campo de captions '{self.caption_field}' não encontrado no split. Campos disponíveis: {sample_keys}")
+        print(f"Dataset carregado com {len(self.train_data)} exemplos (split: {self.dataset_split})")
         
     def encode_images(self, images: List[Image.Image]) -> torch.Tensor:
         """Codifica uma lista de imagens usando o modelo carregado (CLIP-like)."""
@@ -85,6 +109,15 @@ class CLIPRetrievalBenchmark:
 
         return text_features
     
+    def select_caption(self, captions: List[str]) -> str:
+        """Seleciona a legenda conforme a política configurada (maior ou menor)."""
+        if not captions:
+            raise ValueError("Lista de captions vazia.")
+        if self.caption_selection == "longest":
+            return max(captions, key=len)
+        else:
+            return min(captions, key=len)
+    
     def create_retrieval_pairs(self, num_samples: int = 1000, num_negatives: int = 9) -> Tuple[List[Dict], List[Dict]]:
         """
         Cria pares para teste de retrieval
@@ -107,10 +140,10 @@ class CLIPRetrievalBenchmark:
         for idx in tqdm(indices, desc="Criando pares"):
             sample = self.train_data[idx]
             image = sample['image']
-            captions = sample['captions']
+            captions = sample[self.caption_field]
             
-            # Escolhe uma legenda aleatória como query
-            query_caption = random.choice(captions)
+            # Escolhe a legenda conforme a política (maior/menor)
+            query_caption = self.select_caption(captions)
             
             # Cria pares para texto->imagem
             # Positivo: imagem correta
@@ -133,8 +166,8 @@ class CLIPRetrievalBenchmark:
             # Negativos: legendas de outras imagens
             negative_captions = []
             for neg_idx in negative_indices:
-                neg_captions = self.train_data[neg_idx]['captions']
-                negative_captions.append(random.choice(neg_captions))
+                neg_captions = self.train_data[neg_idx][self.caption_field]
+                negative_captions.append(self.select_caption(neg_captions))
             
             image_to_text_pairs.append({
                 'query_image': image,
@@ -158,6 +191,9 @@ class CLIPRetrievalBenchmark:
         print("Avaliando retrieval texto->imagem...")
         
         correct_predictions = 0
+        recall_at_1 = 0
+        recall_at_3 = 0
+        recall_at_5 = 0
         total_predictions = len(pairs)
         
         for pair in tqdm(pairs, desc="Testando texto->imagem"):
@@ -177,12 +213,26 @@ class CLIPRetrievalBenchmark:
             # Verifica se acertou
             if predicted_idx == pair['correct_idx']:
                 correct_predictions += 1
+            
+            # Calcula Recall@K
+            candidate_count = similarities.shape[0]
+            max_k = min(5, candidate_count)
+            topk_indices = similarities.topk(k=max_k).indices.tolist()
+            if pair['correct_idx'] in topk_indices[:1]:
+                recall_at_1 += 1
+            if pair['correct_idx'] in topk_indices[:3]:
+                recall_at_3 += 1
+            if pair['correct_idx'] in topk_indices[:5]:
+                recall_at_5 += 1
         
         accuracy = correct_predictions / total_predictions
         return {
             'accuracy': accuracy,
             'correct_predictions': correct_predictions,
-            'total_predictions': total_predictions
+            'total_predictions': total_predictions,
+            'recall@1': recall_at_1 / total_predictions,
+            'recall@3': recall_at_3 / total_predictions,
+            'recall@5': recall_at_5 / total_predictions
         }
     
     def evaluate_image_to_text(self, pairs: List[Dict]) -> Dict[str, float]:
@@ -225,53 +275,106 @@ class CLIPRetrievalBenchmark:
             'total_predictions': total_predictions
         }
     
-    def run_benchmark(self, num_samples: int = 1000, num_negatives: int = 9) -> Dict[str, Dict[str, float]]:
+    def run_benchmark(self, num_samples: int = 1000, num_negatives: int = 9, metrics: List[str] = None, text_to_image_pairs: Optional[List[Dict]] = None, image_to_text_pairs: Optional[List[Dict]] = None) -> Dict[str, Dict[str, float]]:
         """
         Executa o benchmark completo
         
         Args:
             num_samples: Número de amostras para teste
             num_negatives: Número de exemplos negativos por amostra
+            metrics: Lista de métricas a calcular. Opções: ri2t, rt2i, r@1, r@3, r@5
             
         Returns:
             Dicionário com resultados do benchmark
         """
+        all_metrics = ["ri2t", "rt2i", "r@1", "r@3", "r@5"]
+        if metrics is None or len(metrics) == 0:
+            metrics = all_metrics
+        else:
+            # validação leve
+            invalid = [m for m in metrics if m not in all_metrics]
+            if invalid:
+                raise ValueError(f"Métricas inválidas: {invalid}. Válidas: {all_metrics}")
+        compute_t2i = any(m in metrics for m in ["rt2i", "r@1", "r@3", "r@5"])
+        compute_i2t = "ri2t" in metrics
+
         print(f"Executando benchmark com {num_samples} amostras e {num_negatives} negativos...")
         print(f"Modelo: {self.model_name}")
         print(f"Device: {self.device}")
+        print(f"Seleção de caption: {self.caption_selection}")
+        print(f"Dataset: {self.dataset_id} | Split: {self.dataset_split}")
+        print(f"Métricas selecionadas: {metrics}")
+        print(f"Campo de captions: {self.caption_field}")
         
-        # Cria pares de teste
-        text_to_image_pairs, image_to_text_pairs = self.create_retrieval_pairs(num_samples, num_negatives)
+        # Cria ou reutiliza pares de teste apenas se necessário
+        if compute_t2i or compute_i2t:
+            if text_to_image_pairs is None or image_to_text_pairs is None:
+                text_to_image_pairs, image_to_text_pairs = self.create_retrieval_pairs(num_samples, num_negatives)
+        else:
+            text_to_image_pairs, image_to_text_pairs = ([], [])
         
         # Avalia texto->imagem
-        text_to_image_results = self.evaluate_text_to_image(text_to_image_pairs)
+        text_to_image_results = None
+        if compute_t2i:
+            text_to_image_results = self.evaluate_text_to_image(text_to_image_pairs)
         
         # Avalia imagem->texto
-        image_to_text_results = self.evaluate_image_to_text(image_to_text_pairs)
+        image_to_text_results = None
+        if compute_i2t:
+            image_to_text_results = self.evaluate_image_to_text(image_to_text_pairs)
         
         # Calcula média geral
-        overall_accuracy = (text_to_image_results['accuracy'] + image_to_text_results['accuracy']) / 2
+        overall_accuracy = None
+        if compute_t2i and compute_i2t:
+            overall_accuracy = (text_to_image_results['accuracy'] + image_to_text_results['accuracy']) / 2
         
-        results = {
-            'text_to_image': text_to_image_results,
-            'image_to_text': image_to_text_results,
-            'overall_accuracy': overall_accuracy
-        }
+        results = {}
+        if text_to_image_results is not None:
+            # Filtra recalls conforme métricas selecionadas
+            if "rt2i" not in metrics:
+                # Se precisão de t2i não foi solicitada, mas recalls foram, mantemos recalls e removemos accuracy
+                text_to_image_results = {k: v for k, v in text_to_image_results.items() if k.startswith('recall@')}
+            else:
+                # Se foi solicitada, podemos ainda remover recalls não escolhidos
+                pass
+            # Remover recalls não selecionados
+            for rk in ["recall@1", "recall@3", "recall@5"]:
+                if rk == "recall@1" and "r@1" not in metrics and rk in text_to_image_results:
+                    del text_to_image_results[rk]
+                if rk == "recall@3" and "r@3" not in metrics and rk in text_to_image_results:
+                    del text_to_image_results[rk]
+                if rk == "recall@5" and "r@5" not in metrics and rk in text_to_image_results:
+                    del text_to_image_results[rk]
+            results['text_to_image'] = text_to_image_results
+        if image_to_text_results is not None:
+            results['image_to_text'] = image_to_text_results
+        if overall_accuracy is not None:
+            results['overall_accuracy'] = overall_accuracy
         
         return results
 
 def main():
     """Função principal para executar o benchmark"""
+    parser = argparse.ArgumentParser(description="Benchmark de retrieval para modelos CLIP-like")
+    parser.add_argument("--caption-selection", choices=["longest", "shortest"], default="longest", help="Política para escolher a legenda por imagem")
+    parser.add_argument("--num-samples", type=int, default=1000, help="Número de amostras para teste")
+    parser.add_argument("--num-negatives", type=int, default=9, help="Número de negativos por amostra")
+    parser.add_argument("--dataset-id", type=str, default="VerboVision/Flickr30k-PT-Framed30k", help="ID do dataset no HuggingFace Hub")
+    parser.add_argument("--dataset-split", type=str, default="test", help="Split do dataset a ser usado")
+    parser.add_argument("--metrics", nargs='*', default=["ri2t", "rt2i", "r@1", "r@3", "r@5"], help="Métricas a calcular: ri2t rt2i r@1 r@3 r@5")
+    parser.add_argument("--caption-field", type=str, default="captions", help="Nome do campo no dataset que contém as captions")
+    args = parser.parse_args()
+    
     # Configuração do benchmark
-    NUM_SAMPLES = 1000  # Número de amostras para teste
-    NUM_NEGATIVES = 9   # Número de exemplos negativos por amostra
+    NUM_SAMPLES = args.num_samples  # Número de amostras para teste
+    NUM_NEGATIVES = args.num_negatives   # Número de exemplos negativos por amostra
     
     # Inicializa o benchmark
-    benchmark = CLIPRetrievalBenchmark()
+    benchmark = CLIPRetrievalBenchmark(caption_selection=args.caption_selection, dataset_id=args.dataset_id, dataset_split=args.dataset_split, caption_field=args.caption_field)
     
     # Executa o benchmark
     start_time = time.time()
-    results = benchmark.run_benchmark(NUM_SAMPLES, NUM_NEGATIVES)
+    results = benchmark.run_benchmark(NUM_SAMPLES, NUM_NEGATIVES, metrics=args.metrics)
     end_time = time.time()
     
     # Exibe resultados
@@ -284,15 +387,22 @@ def main():
     print(f"Negativos por amostra: {NUM_NEGATIVES}")
     print()
     
-    print("Texto -> Imagem:")
-    print(f"  Acurácia: {results['text_to_image']['accuracy']:.4f} ({results['text_to_image']['correct_predictions']}/{results['text_to_image']['total_predictions']})")
+    if 'text_to_image' in results:
+        print("Texto -> Imagem:")
+        if 'accuracy' in results['text_to_image']:
+            print(f"  Acurácia: {results['text_to_image']['accuracy']:.4f} ({results['text_to_image'].get('correct_predictions', 0)}/{results['text_to_image'].get('total_predictions', 0)})")
+        for rk in ['recall@1', 'recall@3', 'recall@5']:
+            if rk in results['text_to_image']:
+                print(f"  {rk}: {results['text_to_image'][rk]:.4f}")
     print()
     
-    print("Imagem -> Texto:")
-    print(f"  Acurácia: {results['image_to_text']['accuracy']:.4f} ({results['image_to_text']['correct_predictions']}/{results['image_to_text']['total_predictions']})")
-    print()
+    if 'image_to_text' in results:
+        print("Imagem -> Texto:")
+        print(f"  Acurácia: {results['image_to_text']['accuracy']:.4f} ({results['image_to_text']['correct_predictions']}/{results['image_to_text']['total_predictions']})")
+        print()
     
-    print(f"Acurácia Geral: {results['overall_accuracy']:.4f}")
+    if 'overall_accuracy' in results and results['overall_accuracy'] is not None:
+        print(f"Acurácia Geral: {results['overall_accuracy']:.4f}")
     print("="*60)
     
     return results
